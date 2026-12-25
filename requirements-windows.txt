@@ -1,0 +1,15 @@
+# Compilación con CPython 3.12 x64
+-r requirements.txt
+msvc-runtime==14.51.36231
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+customtkinter==6.0.0
+ctranslate2==4.9.5
+huggingface-hub==2.8.0
+onnxruntime==1.32.0
+numpy==2.5.5
+pillow==13.0.0
+requests==2.34.2
+sounddevice==0.5.6
+keyboard==0.13.5
+tokenizers==0.23.3

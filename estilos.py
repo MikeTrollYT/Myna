@@ -2,26 +2,26 @@ import customtkinter as ctk
 
 # ------------------------------- COLORES -------------------------------
 
-FONDO = "#F6F4EE"                 # paper
-PANEL = "#FFFDF8"
-PANEL_ALTERNATIVO = "#EFEADD"
-ENTRADA = "#F8F6EF"
-TEXTO = "#1C1E26"                 # ink
-TEXTO_SECUNDARIO = "#76705F"      # gris cálido para párrafos y ayudas
-TEXTO_MICRO = "#8C8573"           # etiquetas pequeñas en mono
-TEXTO_DESACTIVADO = "#A69C89"
+FONDO = ("#F6F4EE", "#17181C")                 # paper
+PANEL = ("#FFFDF8", "#222329")
+PANEL_ALTERNATIVO = ("#EFEADD", "#36363E")
+ENTRADA = ("#F8F6EF", "#1B1C21")
+TEXTO = ("#1C1E26", "#F6F4EE")                 # ink
+TEXTO_SECUNDARIO = ("#686458", "#C6C1B5")      # gris cálido para párrafos y ayudas
+TEXTO_MICRO = ("#736E60", "#B6B1A5")           # etiquetas pequeñas en mono
+TEXTO_DESACTIVADO = ("#A69C89", "#918D85")
 TEXTO_SOBRE_COLOR = "#1C1E26"
-TINTA_ACTIVA = "#343846"          # hover de los botones oscuros
+TINTA_ACTIVA = ("#343846", "#E6DFCE")          # hover de los botones oscuros
 PRIMARIO = "#F2B705"              # myna
 PRIMARIO_ACTIVO = "#D99F00"
-ACENTO = "#6B4A3B"                # bark
+ACENTO = ("#6B4A3B", "#E9BC91")                # bark
 ACENTO_ACTIVO = "#56392E"
 PELIGRO = "#B94E48"
 PELIGRO_ACTIVO = "#9E3E39"
-PELIGRO_SUAVE = "#F7E5DF"
-BORDES = "#E2DCCD"
+PELIGRO_SUAVE = ("#F7E5DF", "#442A2B")
+BORDES = ("#E2DCCD", "#414147")
 SOMBRA = "#E8E2D5"
-INTERRUPTOR_APAGADO = "#CFC8B8"
+INTERRUPTOR_APAGADO = ("#CFC8B8", "#64636A")
 TRANSPARENTE = "transparent"
 
 # ------------------------------ TIPOGRAFÍAS ------------------------------
@@ -33,36 +33,36 @@ FUENTE_TITULO = (FUENTE, 30, "bold")
 FUENTE_TITULO_SERIF = (FUENTE_SERIF, 36, "italic")
 FUENTE_SECCION = (FUENTE, 14, "bold")
 FUENTE_NOMBRE_VOZ = (FUENTE, 18, "bold")
-FUENTE_CUERPO = (FUENTE, 12)
+FUENTE_CUERPO = (FUENTE, 13)
 FUENTE_NEGRITA = (FUENTE, 12, "bold")
-FUENTE_PEQUENA = (FUENTE, 11)
+FUENTE_PEQUENA = (FUENTE, 12)
 FUENTE_PEQUENA_NEGRITA = (FUENTE, 11, "bold")
 FUENTE_MICRO = (FUENTE_MONO, 10)
 FUENTE_MICRO_NEGRITA = (FUENTE_MONO, 10, "bold")
-FUENTE_BOTON = (FUENTE, 12, "bold")
+FUENTE_BOTON = (FUENTE, 13, "bold")
 FUENTE_BOTON_GRANDE = (FUENTE, 14, "bold")
-FUENTE_LOG = (FUENTE_MONO, 11)
+FUENTE_LOG = (FUENTE_MONO, 12)
 FUENTE_MEDIDOR = (FUENTE_MONO, 9)
 
 # -------------------------------- MEDIDAS --------------------------------
 
-MARGEN = 22              # margen exterior de cada vista
-SEPARACION = 14          # espacio vertical entre tarjetas
-PAD_TARJETA = 22         # margen interior de las tarjetas
-PAD_FILA = (11, 11)      # espacio vertical de cada fila de ajustes
-ANCHO_ETIQUETA = 230     # ancho de la columna de etiquetas en Configuración
-RADIO_TARJETA = 26
+MARGEN = 20              # margen exterior de cada vista
+SEPARACION = 12          # espacio vertical entre tarjetas
+PAD_TARJETA = 18         # margen interior de las tarjetas
+PAD_FILA = (8, 8)      # espacio vertical de cada fila de ajustes
+ANCHO_ETIQUETA = 202     # ancho de la columna de etiquetas en Configuración
+RADIO_TARJETA = 20
 RADIO_BOTON = 20         # = alto/2: píldora completa
 RADIO_BOTON_GRANDE = 26
-RADIO_ENTRADA = 18
-RADIO_AVATAR = 34        # = AVATAR_PRINCIPAL/2: las fotos son círculos
+RADIO_ENTRADA = 12
+RADIO_AVATAR = 24        # = AVATAR_PRINCIPAL/2: las fotos son círculos
 ALTO_BOTON = 40
 ALTO_BOTON_GRANDE = 52
 ALTO_ENTRADA = 38
-AVATAR_PRINCIPAL = 68    # foto de la voz activa en la vista principal
-AVATAR_BIBLIOTECA = 108  # foto en la biblioteca de voces
-TARJETA_VOZ_ANCHO = 200  # ancho de cada cuadrito de la biblioteca
-TARJETA_VOZ_ALTO = 236   # alto de cada cuadrito de la biblioteca
+AVATAR_PRINCIPAL = 48    # foto de la voz activa en la vista principal
+AVATAR_BIBLIOTECA = 94  # foto en la biblioteca de voces
+TARJETA_VOZ_ANCHO = 186  # ancho de cada cuadrito de la biblioteca
+TARJETA_VOZ_ALTO = 228   # alto de cada cuadrito de la biblioteca
 TARJETA_VOZ_GAP = 8      # separación (por cada lado) entre cuadritos
 AVATAR_PIXELES = 192     # resolución interna con la que se guardan las fotos
 
@@ -122,7 +122,7 @@ ETIQUETA = {
 
 INSIGNIA = dict(  # pastilla amarilla en mono, como "OPEN SOURCE" en la web
     fg_color=PRIMARIO,
-    text_color=TEXTO,
+    text_color=TEXTO_SOBRE_COLOR,
     corner_radius=12,
     font=FUENTE_MICRO_NEGRITA,
     height=24,
@@ -130,7 +130,7 @@ INSIGNIA = dict(  # pastilla amarilla en mono, como "OPEN SOURCE" en la web
 
 NUMERO = dict(  # numerito de cada sección de Configuración
     fg_color=PRIMARIO,
-    text_color=TEXTO,
+    text_color=TEXTO_SOBRE_COLOR,
     corner_radius=11,
     font=FUENTE_MICRO_NEGRITA,
     height=22,
@@ -156,7 +156,7 @@ AVATAR_VACIO = dict(  # círculo con la inicial cuando no hay foto
 COLORES_BOTON = {
     # El botón principal es oscuro, como el "Ver en GitHub" de la web
     "primario": dict(fg_color=TEXTO, hover_color=TINTA_ACTIVA,
-                     text_color="#F6F4EE", text_color_disabled="#8D8F99"),
+                     text_color=FONDO, text_color_disabled="#8D8F99"),
     "amarillo": dict(fg_color=PRIMARIO, hover_color=PRIMARIO_ACTIVO,
                      text_color=TEXTO_SOBRE_COLOR, text_color_disabled="#8A6A00"),
     "acento": dict(fg_color=ACENTO, hover_color=ACENTO_ACTIVO,
@@ -243,12 +243,13 @@ BARRA_PROGRESO = dict(  # descarga del modelo Whisper
     corner_radius=4,
 )
 
-CUADRO_TEXTO = dict(  # registro de actividad
-    fg_color=ENTRADA,
-    border_width=1,
-    border_color=BORDES,
+CUADRO_TEXTO = dict(
+    fg_color=PANEL,
+    border_width=0,
     text_color=TEXTO,
-    corner_radius=16,
+    corner_radius=0,
+    scrollbar_button_color=BORDES,
+    scrollbar_button_hover_color=TEXTO_DESACTIVADO,
     font=FUENTE_LOG,
     wrap="word",
 )
@@ -274,7 +275,13 @@ MEDIDOR_MARCO = dict(  # contenedor en píldora del medidor
 MEDIDOR_ALTO = 18
 
 
-def aplicar(root):
+def color(valor):
+    if isinstance(valor, tuple):
+        return valor[ctk.get_appearance_mode() == "Dark"]
+    return valor
+
+
+def aplicar(root, oscuro=False):
     """Aplica el tema base antes de construir los widgets."""
-    ctk.set_appearance_mode("light")
+    ctk.set_appearance_mode("dark" if oscuro else "light")
     root.configure(fg_color=FONDO)

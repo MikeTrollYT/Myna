@@ -18,12 +18,13 @@ import xml.etree.ElementTree as ET
 
 import customtkinter as ctk
 import estilos
+import actualizaciones
+from pathlib import Path
 
 import numpy as np
 import requests
 import sounddevice as sd
-import soundfile as sf
-from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 # ------------------------------- CONSTANTES -------------------------------
 
@@ -50,12 +51,16 @@ COVER_URL = "https://public-platform.r2.fish.audio/cdn-cgi/image/format=webp/cov
 DEFAULT_VOICE_LABEL = "Voz por defecto"
 DEFAULT_FISH_VOICE_ID = "8d2c17a9b26d4d83888ea67a1ee565b2"
 DEFAULTS = {
+    "dark": False,
+    "tray": True,
+    "updates": True,
+    "onboarded": False,
     "input_device": "",
     "output_device": "",
     "hotkey": "f9",
     "fish_api_key": "",
     "fish_voice_id": "",
-    "fish_model": "s2.1-pro-free",
+    "fish_model": "s3-pro-free",
     "voices": [],
     "normalize_loudness": False,   # Normalización de volumen (Fish Audio)
     "normalize_text": False,       # Normalización de texto (Fish Audio)
@@ -71,7 +76,6 @@ DEFAULTS = {
 # de las herramientas de desarrollador de fish.audio), escribelo aqui. Vacio = no se envia.
 TAG_COMPAT_PARAM = ""
 
-STOP_PLAY = threading.Event()
 WHISPER_MODELS = ["base", "small", "medium", "large-v3-turbo"]
 MODELS_DIR = os.path.join(DATA_DIR, "models")   # aqui se guardan los modelos de Whisper
 MODEL_REPOS = {                                 # repositorio de Hugging Face de cada modelo
@@ -85,7 +89,7 @@ MODEL_FILES = ["config.json", "preprocessor_config.json", "model.bin",
                "tokenizer.json", "vocabulary.*"]
 BEAM_SIZE = 1          # 1 = mas rapido; 5 = mas preciso
 SR = 16000
-BLOCK_S = 0.1
+BLOCK_S = 0.05
 BLOCK = int(SR * BLOCK_S)
 PAUSE_CUT = 0.5        # segundos de silencio para cortar un trozo
 MIN_SPEECH = 0.4       # minimo de voz para que un trozo cuente
@@ -127,6 +131,12 @@ def load_config():
             cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
+    if cfg["fish_model"] in ("s2.1-pro-free", ""):
+        cfg["fish_model"] = DEFAULTS["fish_model"]
+    if cfg["whisper_model"] not in WHISPER_MODELS:
+        cfg["whisper_model"] = DEFAULTS["whisper_model"]
+    if not isinstance(cfg["silence_rms"], (int, float)) or not 0.001 <= cfg["silence_rms"] <= 0.05:
+        cfg["silence_rms"] = DEFAULTS["silence_rms"]
     cleaned = []
     if isinstance(cfg["voices"], list):
         for v in cfg["voices"]:
@@ -152,15 +162,17 @@ def extract_id(text):
     m = re.search(r"[0-9a-fA-F]{32}", text)
     if m:
         return m.group(0).lower()
-    if "/" in text:
-        text = text.rstrip("/").split("/")[-1]
-    return text
+    return ""
 
 
 def save_config(cfg):
     try:
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            data = dict(cfg)
+            for key, env in (("fish_api_key", "FISH_API_KEY"), ("hf_token", "HF_TOKEN")):
+                if data[key] == os.environ.get(env):
+                    data[key] = ""
+            json.dump(data, f, indent=2, ensure_ascii=False)
     except OSError:
         pass
 
@@ -265,6 +277,8 @@ def download_model(name, on_progress, cancel=None, log=None, hf_token=""):
                         if time.monotonic() - last[0] >= 0.15:
                             last[0] = time.monotonic()
                             on_progress(done_now, total)
+        if size and os.path.getsize(part) != size:
+            raise OSError(f"Descarga incompleta de {fname}. Vuelve a iniciar para reanudarla.")
         os.replace(part, path)
         done += size or os.path.getsize(path)
         report(force=True)
@@ -307,34 +321,7 @@ def transcribe(model, audio, prev=""):
     return " ".join(s.text.strip() for s in segments).strip()
 
 
-def _play_on(data, sr, dev, log):
-    try:
-        ch = data.shape[1]
-        if sd.query_devices(dev)["max_output_channels"] < ch:
-            data = data.mean(axis=1, keepdims=True).astype("float32")
-            ch = 1
-        with sd.OutputStream(samplerate=sr, device=dev, channels=ch, dtype="float32") as st:
-            for i in range(0, len(data), 2048):
-                if STOP_PLAY.is_set():
-                    break
-                st.write(data[i:i + 2048])
-    except Exception as e:  # noqa: BLE001
-        log(f"Error al reproducir en el dispositivo {dev}: {e}")
-
-
-def play_audio(data, sr, devices, log):
-    """Reproduce el mismo audio a la vez en varios dispositivos de salida."""
-    if data.ndim == 1:
-        data = data.reshape(-1, 1)
-    STOP_PLAY.clear()
-    threads = [threading.Thread(target=_play_on, args=(data, sr, d, log), daemon=True) for d in devices]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-
-def play_pcm_stream(response, devices, log, sample_rate=44100):
+def play_pcm_stream(response, devices, log, stop, started, sample_rate=44100):
     """Reproduce PCM mono de Fish Audio mientras la respuesta sigue llegando."""
     streams = []
     pending = bytearray()
@@ -343,14 +330,17 @@ def play_pcm_stream(response, devices, log, sample_rate=44100):
             streams.append(sd.OutputStream(
                 samplerate=sample_rate,
                 device=dev,
+                latency="low",
                 channels=1,
                 dtype="float32",
             ))
-        STOP_PLAY.clear()
+        if stop.is_set():
+            return
         for stream in streams:
             stream.start()
-        for chunk in response.iter_content(chunk_size=4096):
-            if STOP_PLAY.is_set():
+        first = True
+        for chunk in response.iter_content(chunk_size=1024):
+            if stop.is_set():
                 break
             pending.extend(chunk)
             sample_bytes = len(pending) - (len(pending) % 2)
@@ -365,6 +355,9 @@ def play_pcm_stream(response, devices, log, sample_rate=44100):
             del pending[:sample_bytes]
             for stream in streams:
                 stream.write(samples)
+            if first:
+                first = False
+                log(f"Fish Audio · Primer bloque enviado a la salida en {(time.monotonic()-started)*1000:.0f} ms")
     except Exception as e:  # noqa: BLE001
         log(f"Error al reproducir el audio en streaming: {e}")
     finally:
@@ -376,18 +369,19 @@ def play_pcm_stream(response, devices, log, sample_rate=44100):
                 log(f"Error al cerrar la salida de audio: {e}")
 
 
-def speak(text, cfg, out_idx, log):
+def speak(text, cfg, out_idx, log, stop, session):
+    if stop.is_set():
+        return
     if not cfg["fish_api_key"]:
         log("Falta la clave de Fish Audio.")
         return
     headers = {"Authorization": f"Bearer {cfg['fish_api_key']}", "Content-Type": "application/json"}
-    if cfg.get("fish_model"):
-        headers["model"] = cfg["fish_model"]
+    headers["model"] = cfg.get("fish_model") or DEFAULTS["fish_model"]
     payload = {
         "text": text,
         "format": "pcm",
         "sample_rate": 44100,
-        "latency": "balanced",
+        "latency": "low" if headers["model"] == "s3-pro" else "balanced",
         "normalize": bool(cfg.get("normalize_text", False)),
         "prosody": {
             "speed": 1,
@@ -395,12 +389,15 @@ def speak(text, cfg, out_idx, log):
             "normalize_loudness": bool(cfg.get("normalize_loudness", False)),
         },
     }
+    if headers["model"] not in ("s3-pro", "s3-pro-free"):
+        payload["chunk_length"] = 100
     if TAG_COMPAT_PARAM and cfg.get("tag_compat"):
         payload[TAG_COMPAT_PARAM] = True
     reference_id = cfg["fish_voice_id"] or DEFAULT_FISH_VOICE_ID
     payload["reference_id"] = reference_id
     try:
-        with requests.post(
+        started = time.monotonic()
+        with session.post(
             "https://api.fish.audio/v1/tts",
             headers=headers,
             json=payload,
@@ -408,10 +405,15 @@ def speak(text, cfg, out_idx, log):
             stream=True,
         ) as r:
             if r.status_code != 200:
-                log(f"Fish Audio devolvio {r.status_code}: {r.text[:200]}")
+                detalle = {
+                    401: "Revisa tu clave API en Ajustes.",
+                    403: "Comprueba los permisos de la clave y de la voz.",
+                    429: "Se alcanzó el límite de solicitudes. Inténtalo más tarde.",
+                }.get(r.status_code, r.text[:200])
+                log(f"Fish Audio ({r.status_code}): {detalle}")
                 return
             devices = out_idx if isinstance(out_idx, (list, tuple)) else [out_idx]
-            play_pcm_stream(r, devices, log)
+            play_pcm_stream(r, devices, log, stop, started)
     except requests.RequestException as e:
         log(f"Error de red con Fish Audio: {e}")
 
@@ -428,7 +430,7 @@ class Recorder:
         self.seg_max = 0.0      # nivel maximo del trozo actual
         self.press_max = 0.0    # nivel maximo de toda la pulsacion
         self.sent = False       # si se ha enviado algun trozo a Whisper en esta pulsacion
-        self.preroll = collections.deque(maxlen=3)
+        self.preroll = collections.deque(maxlen=round(0.3 / BLOCK_S))
 
     def _reset(self):
         self.buf = []
@@ -452,10 +454,10 @@ class Recorder:
         self.seg_max = max(self.seg_max, rms)
         self.press_max = max(self.press_max, rms)
         if rms > self.eng.silence_rms:
-            self.speech_s += BLOCK_S
+            self.speech_s = round(self.speech_s + BLOCK_S, 3)
             self.silence_s = 0.0
         else:
-            self.silence_s += BLOCK_S
+            self.silence_s = round(self.silence_s + BLOCK_S, 3)
         seg_len = len(self.buf) * BLOCK_S
         if (self.silence_s >= PAUSE_CUT and self.speech_s >= MIN_SPEECH) or seg_len >= MAX_SEGMENT:
             self._flush()
@@ -506,27 +508,34 @@ class Engine:
         self.ui("log", text)
 
     def start(self, cfg, in_idx, out_idx):
-        self.stop_evt.clear()
+        self.stop_evt = threading.Event()
+        self.button_down = False
         self.silence_rms = cfg["silence_rms"]
         threading.Thread(target=self._run, args=(dict(cfg), in_idx, out_idx), daemon=True).start()
 
     def stop(self):
         self.stop_evt.set()
-        STOP_PLAY.set()
+        self.button_down = False
         try:
             sd.stop()
         except Exception:  # noqa: BLE001
             pass
 
-    def _worker(self, work_q, cfg, out_idx):
+    def _worker(self, work_q, cfg, out_idx, stop, model):
+        with requests.Session() as session:
+            self._process_jobs(work_q, cfg, out_idx, stop, model, session)
+
+    def _process_jobs(self, work_q, cfg, out_idx, stop, model, session):
         texts = []
-        while True:
+        while not stop.is_set():
             job = work_q.get()
-            if job[0] == "quit":
+            if stop.is_set() or job[0] == "quit":
                 break
             if job[0] == "audio":
                 try:
-                    t = transcribe(self.model, job[1], " ".join(texts)[-200:])
+                    t = transcribe(model, job[1], " ".join(texts)[-200:])
+                    if stop.is_set():
+                        return
                 except Exception as e:  # noqa: BLE001
                     self.log(f"Error de transcripcion: {e}")
                     continue
@@ -541,16 +550,15 @@ class Engine:
                 else:
                     self.log(f"TEXTO: {full}")
                     self.ui("status", "Hablando...")
-                    speak(full, cfg, out_idx, self.log)
-                if not self.stop_evt.is_set():
+                    speak(full, cfg, out_idx, self.log, stop, session)
+                if not stop.is_set():
                     self.ui("status", f"Activo. Mantén pulsada '{cfg['hotkey']}' para hablar.")
 
     def _run(self, cfg, in_idx, out_idx):
-        import keyboard
-
         audio_q = queue.Queue()
         work_q = queue.Queue()
         try:
+            import keyboard
             name = cfg["whisper_model"]
             if self.model is None or self.model_name != name:
                 if not model_ready(name):
@@ -573,15 +581,18 @@ class Engine:
 
                 self.model = WhisperModel(model_dir(name), device="cpu", compute_type="int8")
                 self.model_name = name
-            threading.Thread(target=self._worker, args=(work_q, cfg, out_idx), daemon=True).start()
+            if self.stop_evt.is_set():
+                return
+            threading.Thread(target=self._worker,
+                             args=(work_q, cfg, out_idx, self.stop_evt, self.model), daemon=True).start()
             rec = Recorder(self, audio_q, work_q)
-            self.ui("status", f"Activo. Mantén pulsada '{cfg['hotkey']}' para hablar.")
 
             def callback(indata, frames, time_info, status):
                 audio_q.put(indata[:, 0].copy())
 
             with sd.InputStream(samplerate=SR, channels=1, dtype="float32",
                                 blocksize=BLOCK, device=in_idx, callback=callback):
+                self.ui("status", "Activo")
                 while not self.stop_evt.is_set():
                     try:
                         block = audio_q.get(timeout=0.2)
@@ -593,12 +604,13 @@ class Engine:
                         self.log(f"Tecla no válida: '{cfg['hotkey']}'. Cámbiala y vuelve a iniciar.")
                         break
                     if block is not None:
-                        level = float(np.sqrt(np.mean(block ** 2))) if pressed else 0.0
+                        level = float(np.sqrt(np.mean(block ** 2)))
                         self.ui("level", level)
                     rec.feed(block, pressed)
         except Exception as e:  # noqa: BLE001
             self.log(f"Error: {e}")
         finally:
+            self.stop_evt.set()
             work_q.put(("quit",))
             self.ui("status", "Detenido.")
             self.ui("running", False)
@@ -654,8 +666,11 @@ def crear_cabecera(parent, titulo, acento, subtitulo=None, volver=None, insignia
     textos = ctk.CTkFrame(barra, fg_color=estilos.TRANSPARENTE)
     textos.pack(side="left", fill="x", expand=True)
     if marca:
-        logo_size = 54
-        logo = ctk.CTkImage(light_image=cargar_logo_svg(logo_size),
+        logo_size = 42
+        claro = cargar_logo_svg(logo_size * 2)
+        oscuro = Image.new("RGBA", claro.size, estilos.TEXTO[1])
+        oscuro.putalpha(claro.getchannel("A"))
+        logo = ctk.CTkImage(light_image=claro, dark_image=oscuro,
                             size=(logo_size, logo_size))
         ctk.CTkLabel(textos, image=logo, text="").pack(side="left", padx=(0, 10))
         ctk.CTkLabel(textos, text="Myna", **estilos.ETIQUETA["titulo"]).pack(
@@ -682,9 +697,6 @@ def crear_cabecera(parent, titulo, acento, subtitulo=None, volver=None, insignia
 
 
 # ------------------------ TARJETA CENTRAL (ONDA DE VOZ) ------------------------
-# Todo se dibuja a mano: el fondo (sombra, resplandor, puntitos, píldora) con PIL a doble
-# resolución para que los bordes salgan suaves, y la onda, el medidor y el micrófono encima.
-
 ESTADOS_PANEL = (   # (texto de estado que envía el motor, etiqueta corta, modo)
     ("Grabando", "GRABANDO", "grabando"),
     ("Detenido", "DETENIDO", "off"),
@@ -712,73 +724,49 @@ def _escala(widget):
     return ctk.ScalingTracker.get_window_scaling(widget)
 
 
-def geometria_panel(w, h, esc):
-    """Posiciones (en píxeles) de la tarjeta, la píldora del micro y la zona de la onda."""
-    mx, arriba, abajo = 14 * esc, 6 * esc, 30 * esc
-    x0, y0, x1, y1 = mx, arriba, w - mx, h - abajo
-    alto_p, margen_p = 58 * esc, 18 * esc
-    py1 = y1 - margen_p
-    py0 = py1 - alto_p
-    return {
-        "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-        "px0": x0 + margen_p, "px1": x1 - margen_p,
-        "py0": py0, "py1": py1, "pyc": (py0 + py1) / 2, "alto_p": alto_p,
-        "wy0": y0 + 52 * esc, "wy1": py0 - 14 * esc,
-    }
+def icono(nombre, color=estilos.TEXTO, size=18):
+    """Iconos de trazo uniforme, sin depender de las fuentes de símbolos de Windows."""
+    if isinstance(color, tuple):
+        return ctk.CTkImage(light_image=icono(nombre, color[0], size).cget("light_image"),
+                            dark_image=icono(nombre, color[1], size).cget("light_image"),
+                            size=(size, size))
+    im = Image.new("RGBA", (96, 96))
+    d = ImageDraw.Draw(im)
+    if nombre == "ajustes":
+        for y, x in ((26, 34), (68, 61)):
+            d.line((10, y, 86, y), fill=color, width=8)
+            d.ellipse((x-12, y-12, x+12, y+12), fill=estilos.PANEL[color == estilos.TEXTO[1]], outline=color, width=7)
+    elif nombre == "play":
+        d.polygon([(24, 10), (84, 48), (24, 86)], fill=color)
+    elif nombre == "stop":
+        d.rounded_rectangle((14, 14, 82, 82), radius=12, fill=color)
+    elif nombre == "voz":
+        for i, h in enumerate((10, 23, 36, 16, 7)):
+            x = 14 + i * 17
+            d.rounded_rectangle((x-5, 48-h, x+5, 48+h), radius=5, fill=color)
+    return ctk.CTkImage(light_image=im, size=(size, size))
 
 
-def pil_fondo_panel(w, h, esc, activo):
-    """Imagen de fondo de la tarjeta: sombra, tarjeta, resplandor amarillo, puntitos y píldora."""
-    g = geometria_panel(w, h, esc)
-    ss = 2
-
-    def s(v):
-        return int(round(v * ss))
-
-    W, H = w * ss, h * ss
-    caja = (s(g["x0"]), s(g["y0"]), s(g["x1"]), s(g["y1"]))
-    radio = s(30 * esc)
-
-    base = Image.new("RGB", (W, H), _rgb(estilos.FONDO))
-    sombra = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(sombra).rounded_rectangle(
-        (caja[0] + s(14 * esc), caja[1] + s(14 * esc), caja[2] - s(14 * esc), caja[3] + s(8 * esc)),
-        radius=radio, fill=80)
-    sombra = sombra.filter(ImageFilter.GaussianBlur(s(10 * esc)))
-    base.paste(Image.new("RGB", (W, H), _rgb(estilos.ACENTO)), mask=sombra)
-
-    tarjeta = Image.new("RGB", (W, H), _rgb(estilos.PANEL))
-    cx = (caja[0] + caja[2]) / 2
-    cy = s((g["wy0"] + g["wy1"]) / 2)
-    rx = (caja[2] - caja[0]) * (0.46 if activo else 0.36)
-    ry = s((g["wy1"] - g["wy0"]) / 2) * (1.9 if activo else 1.5)
-    yy, xx = np.ogrid[0:H, 0:W]
-    d = np.sqrt(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2)
-    a = np.clip(1 - d, 0, 1) ** 1.8 * (0.8 if activo else 0.55)
-    arr = np.asarray(tarjeta, dtype=np.float32)
-    glow = np.array(_rgb("#F7CE4A"), dtype=np.float32)
-    arr = arr * (1 - a[..., None]) + glow * a[..., None]
-    tarjeta = Image.fromarray(arr.astype(np.uint8))
-
-    puntos = Image.new("L", (W, H), 0)
-    dp = ImageDraw.Draw(puntos)
-    paso = s(22 * esc)
-    r = max(1, s(0.9 * esc))
-    for y in range(caja[1] + paso // 2, caja[3], paso):
-        for x in range(caja[0] + paso // 2, caja[2], paso):
-            dp.ellipse((x - r, y - r, x + r, y + r), fill=30)
-    tarjeta.paste(Image.new("RGB", (W, H), _rgb(estilos.TEXTO)), mask=puntos)
-
-    pildora = (s(g["px0"]), s(g["py0"]), s(g["px1"]), s(g["py1"]))
-    ImageDraw.Draw(tarjeta).rounded_rectangle(
-        pildora, radius=(pildora[3] - pildora[1]) // 2, fill=_rgb(estilos.ENTRADA),
-        outline=_rgb(estilos.BORDES), width=ss)
-
-    mascara = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mascara).rounded_rectangle(caja, radius=radio, fill=255)
-    base.paste(tarjeta, mask=mascara)
-    ImageDraw.Draw(base).rounded_rectangle(caja, radius=radio, outline=_rgb(estilos.BORDES), width=ss)
-    return base.resize((w, h), Image.LANCZOS)
+def fondo_panel(w, h, esc):
+    """Fondo estático. El degradado usa una máscara pequeña, independiente del DPI."""
+    base = Image.new("RGB", (w, h), estilos.color(estilos.FONDO))
+    card = Image.new("RGB", base.size, estilos.color(estilos.PANEL))
+    glow = Image.radial_gradient("L").point(lambda x: max(0, 94 - x))
+    glow = glow.resize((w, h))
+    card.paste(estilos.color(("#FFD55A", "#916D15")), (0, -round(20 * esc), w, h-round(20 * esc)), glow)
+    d = ImageDraw.Draw(card)
+    step = round(18 * esc)
+    for y in range(round(42 * esc), h - round(80 * esc), step):
+        for x in range(w // 2 % step, w, step):
+            d.ellipse((x, y, x+1, y+1), fill=estilos.color(("#E8DFC8", "#454039")))
+    radio = round(estilos.RADIO_TARJETA * esc)
+    mask = Image.new("L", (2*w, 2*h))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 2*w-1, 2*h-1), radius=2*radio, fill=255)
+    base.paste(estilos.color(estilos.BORDES), (0, 0, w, h), mask.resize(base.size, Image.Resampling.LANCZOS))
+    mask.paste(0, (0, 0, 2*w, 2*h))
+    ImageDraw.Draw(mask).rounded_rectangle((2, 2, 2*w-3, 2*h-3), radius=2*radio-2, fill=255)
+    base.paste(card, mask=mask.resize(base.size, Image.Resampling.LANCZOS))
+    return base
 
 
 def pil_microfono(d, color_fondo, color_icono):
@@ -800,7 +788,7 @@ def pil_microfono(d, color_fondo, color_icono):
 
 def dibujar_medidor(canvas, val, thr, esc, segmentos=24):
     """Medidor de nivel a segmentos: se enciende hasta `val`; el segmento oscuro marca el umbral."""
-    m = estilos.MEDIDOR
+    m = {k: estilos.color(v) for k, v in estilos.MEDIDOR.items()}
     w = max(canvas.winfo_width(), 60)
     h = max(canvas.winfo_height(), 10)
     canvas.delete("all")
@@ -826,217 +814,158 @@ def dibujar_medidor(canvas, val, thr, esc, segmentos=24):
 
 
 class PanelVoz(tk.Canvas):
-    """Tarjeta principal: estado, onda de voz animada y botón de hablar (el micrófono)."""
-
-    ALTO = 280
-    BARRAS = 37
-    SEGMENTOS = 22
+    """Onda estática en reposo. Durante la grabación muestra los niveles reales."""
+    BARRAS = 53
 
     def __init__(self, parent, app):
+        super().__init__(parent, bg=estilos.color(estilos.FONDO), highlightthickness=0, bd=0, width=1, height=1)
         self.app = app
-        self.esc = _escala(app)
-        super().__init__(parent, bg=estilos.FONDO, highlightthickness=0, bd=0,
-                         height=int(self.ALTO * self.esc))
-        self.modo = "off"            # off | listo | grabando | ocupado
-        self.etiqueta = "DETENIDO"
-        self.t = 0.0
-        self.ticks = 0
-        self.nivel = 0.0
+        self.modo, self.etiqueta = "off", "DETENIDO"
         self.hist = collections.deque([0.0] * self.BARRAS, maxlen=self.BARRAS)
+        self._resize_job = self._animation = None
         self._tam = None
-        self._imgs = {}
-        self._items = {}
-        self._barras, self._bx = [], []
-        self._segs = []
-        self._resize_job = None
         self.bind("<Configure>", self._on_configure)
+        self.bind("<Map>", lambda _: self._animar())
         self.bind("<ButtonRelease-1>", self._soltar)
-        self.after(100, self._tick)
+        self.bind("<Unmap>", self._soltar)
+        self.control = ctk.CTkFrame(self, fg_color=estilos.ENTRADA, bg_color=estilos.PANEL,
+                                    border_width=1, border_color=estilos.BORDES, corner_radius=21)
+        self.micros = {
+            k: ctk.CTkImage(light_image=pil_microfono(96, fondo, tinta), size=(42, 42))
+            for k, fondo, tinta in (("normal", estilos.PRIMARIO, estilos.TEXTO_SOBRE_COLOR),
+                                    ("activo", estilos.PELIGRO, "#FFFDF8"))
+        }
+        self.mic = ctk.CTkLabel(self.control, text="", image=self.micros["normal"])
+        self.mic.pack(side="left", padx=(10, 12), pady=9)
+        app.start_btn = ctk.CTkButton(self.control, text="Iniciar", command=app.toggle,
+                                       image=icono("play", estilos.PANEL, 15), bg_color=estilos.ENTRADA,
+                                       **estilos.boton("primario", width=122, height=42))
+        app.start_btn.pack(side="right", padx=(10, 10))
+        self.hint = ctk.CTkLabel(self.control, text="", **estilos.ETIQUETA["cuerpo"])
+        self.hint.pack(side="left", fill="x", expand=True)
+        for widget in (self.mic, self.hint):
+            widget.bind("<ButtonPress-1>", self._pulsar)
+            widget.bind("<ButtonRelease-1>", self._soltar)
+        self.control.place(relx=0.5, rely=1, y=-14, relwidth=0.95, anchor="s")
+        self.actualizar_texto()
 
-    # ---- construcción ----
     def _on_configure(self, _event):
         if self._resize_job:
             self.after_cancel(self._resize_job)
-        self._resize_job = self.after(80, self._construir)
+        self._resize_job = self.after(45, self._construir)
 
     def _construir(self):
         self._resize_job = None
         w, h = self.winfo_width(), self.winfo_height()
-        if w < 200 or h < 100 or (w, h) == self._tam:
+        esc = _escala(self.app)
+        if w < 200 or h < 100 or (w, h, esc) == self._tam:
             return
-        self._tam = (w, h)
-        esc = self.esc = _escala(self.app)
-        g = geometria_panel(w, h, esc)
-        d = int(round(g["alto_p"] - 12 * esc))
-        colores_mic = {"off": ("#C9C2B2", estilos.PANEL), "listo": (estilos.TEXTO, estilos.FONDO),
-                       "grabando": (estilos.PRIMARIO, estilos.TEXTO)}
-        self._imgs = {
-            "fondo": {a: ImageTk.PhotoImage(pil_fondo_panel(w, h, esc, a), master=self)
-                      for a in (False, True)},
-            "mic": {k: ImageTk.PhotoImage(pil_microfono(d, *c), master=self)
-                    for k, c in colores_mic.items()},
-        }
+        self._tam = w, h, esc
         self.delete("all")
-        self._items = {}
-        self.create_image(0, 0, anchor="nw", image=self._imgs["fondo"][False], tags="fondo")
-
-        # Cabecera de la tarjeta: punto de estado + etiquetas en mono
-        fm = (estilos.FUENTE_MONO, -round(11 * esc))
-        yh = g["y0"] + 28 * esc
-        xp = g["x0"] + 30 * esc
+        self._img = ImageTk.PhotoImage(fondo_panel(w, h, esc), master=self)
+        self.create_image(0, 0, anchor="nw", image=self._img)
+        x, y = 24 * esc, 25 * esc
+        font = (estilos.FUENTE_MONO, -round(11 * esc), "bold")
         r = 4 * esc
-        self._items["punto"] = self.create_oval(xp - r, yh - r, xp + r, yh + r,
-                                                fill=COLOR_PUNTO["off"], outline="")
-        self._items["estado"] = self.create_text(xp + 14 * esc, yh, anchor="w", text=self.etiqueta,
-                                                 font=fm, fill=estilos.TEXTO_MICRO)
-        self.create_text(g["x1"] - 30 * esc, yh, anchor="e", text="MYNA · LOCAL",
-                         font=fm, fill=estilos.TEXTO_MICRO)
+        self.create_oval(x-r, y-r, x+r, y+r, outline="", tags="punto")
+        self.create_text(x + 12 * esc, y, anchor="w", font=font, fill=estilos.color(estilos.TEXTO), tags="estado")
+        self.create_text(w-x, y, anchor="e", font=font, fill=estilos.color(estilos.TEXTO_MICRO), tags="modelo")
+        self._barras = []
+        paso = min(12 * esc, (w-92*esc)/(self.BARRAS-1))
+        self._yc = (h-42*esc)/2
+        self._amp = max(4, min(52*esc, self._yc-46*esc))
+        for i in range(self.BARRAS):
+            bx = w/2 + (i-self.BARRAS//2)*paso
+            item = self.create_line(bx, 0, bx, 1, width=max(2, round(paso*0.52)), capstyle="round")
+            self._barras.append((item, bx))
+        self.actualizar_texto()
+        self._onda()
 
-        # Onda de voz
-        n = self.BARRAS
-        wx0, wx1 = g["x0"] + 70 * esc, g["x1"] - 70 * esc
-        paso = (wx1 - wx0) / (n - 1)
-        self._ancho_barra = max(3, round(min(7 * esc, paso * 0.55)))
-        self._yc = (g["wy0"] + g["wy1"]) / 2
-        self._amp = max((g["wy1"] - g["wy0"]) / 2 - self._ancho_barra / 2, 4)
-        self._bx = [wx0 + i * paso for i in range(n)]
-        self._barras = [
-            self.create_line(x, self._yc - 1, x, self._yc + 1, width=self._ancho_barra,
-                             capstyle="round", fill=estilos.ACENTO)
-            for x in self._bx]
-
-        # Píldora inferior: micrófono, texto y medidor
-        self._rr = d / 2
-        self._mx = g["px0"] + g["alto_p"] / 2
-        self._my = g["pyc"]
-        self._items["anillo"] = self.create_oval(
-            self._mx - self._rr, self._my - self._rr, self._mx + self._rr, self._my + self._rr,
-            outline=estilos.PRIMARIO, width=max(2, round(2 * esc)), state="hidden")
-        self._items["mic"] = self.create_image(self._mx, self._my, image=self._imgs["mic"]["off"],
-                                               tags="mic")
-        self.tag_bind("mic", "<ButtonPress-1>", self._pulsar)
-        self.tag_bind("mic", "<Enter>", lambda _e: self.configure(cursor="hand2"))
-        self.tag_bind("mic", "<Leave>", lambda _e: self.configure(cursor=""))
-        self._items["texto"] = self.create_text(
-            self._mx + self._rr + 16 * esc, self._my, anchor="w", text="",
-            font=(estilos.FUENTE, -round(13 * esc)), fill="#9A968A")
-
-        ns = self.SEGMENTOS
-        mw = min(170 * esc, (g["px1"] - g["px0"]) * 0.3)
-        mx1 = g["px1"] - 28 * esc
-        pas = mw / ns
-        grosor = max(2, round(min(3.2 * esc, pas * 0.55)))
-        self._segs = []
-        for i in range(ns):
-            x = mx1 - mw + (i + 0.5) * pas
-            mitad = (3 + 7 * i / (ns - 1)) * esc
-            self._segs.append(self.create_line(x, self._my - mitad, x, self._my + mitad,
-                                               width=grosor, capstyle="round",
-                                               fill=estilos.MEDIDOR["barra_inactiva"]))
-        self._aplicar_modo()
+    def set_estado(self, texto):
+        for prefijo, etiqueta, modo in ESTADOS_PANEL:
+            if texto.startswith(prefijo):
+                self.modo, self.etiqueta = modo, etiqueta
+                break
+        self.actualizar_texto()
+        if self._tam:
+            self._onda()
         self._animar()
 
-    # ---- estado ----
-    def set_estado(self, texto):
-        etiqueta, modo = "EN CURSO", "ocupado"
-        for prefijo, etq, mod in ESTADOS_PANEL:
-            if texto.startswith(prefijo):
-                etiqueta, modo = etq, mod
-                break
-        self.etiqueta, self.modo = etiqueta, modo
-        self._aplicar_modo()
-
     def actualizar_texto(self):
-        if "texto" not in self._items:
-            return
         tecla = self.app.key_var.get().upper()
         textos = {
-            "off": "Pulsa Iniciar para empezar",
-            "listo": f"Mantén pulsado el micro o {tecla}",
-            "grabando": "Escuchando…",
+            "off": f"Inicia y mantén pulsada la tecla {tecla}",
+            "listo": f"Mantén pulsado el micro o la tecla {tecla}",
+            "grabando": "Escuchando… Suelta para enviar",
             "ocupado": self.etiqueta.capitalize() + "…",
         }
-        self.itemconfigure(self._items["texto"], text=textos[self.modo],
-                           fill=estilos.TEXTO if self.modo == "grabando" else "#9A968A")
+        self.hint.configure(text=textos[self.modo])
+        self.mic.configure(image=self.micros["activo" if self.modo == "grabando" else "normal"])
+        for widget in (self.mic, self.hint):
+            widget.configure(cursor="hand2" if self.modo == "listo" else "")
+        self.itemconfigure("punto", fill=estilos.color(COLOR_PUNTO[self.modo]))
+        self.itemconfigure("estado", text=self.etiqueta)
+        self.itemconfigure("modelo", text="WHISPER  /  " + self.app.model_var.get().upper())
 
-    def _aplicar_modo(self):
-        if not self._items:
-            return
-        self.itemconfigure(self._items["punto"], fill=COLOR_PUNTO[self.modo])
-        self.itemconfigure(self._items["estado"], text=self.etiqueta)
-        self.itemconfigure("fondo", image=self._imgs["fondo"][self.modo == "grabando"])
-        clave = "off" if self.modo == "off" else "grabando" if self.modo == "grabando" else "listo"
-        self.itemconfigure(self._items["mic"], image=self._imgs["mic"][clave])
-        self.actualizar_texto()
-
-    # ---- botón de hablar ----
     def _pulsar(self, _event):
-        self.app.engine.button_down = True
+        if self.modo == "listo":
+            self.app.engine.button_down = True
 
     def _soltar(self, _event):
         self.app.engine.button_down = False
 
-    # ---- animación ----
-    def _tick(self):
-        activa = bool(self._tam and self._items and self.winfo_ismapped())
-        try:
-            self.after(33 if activa else 250, self._tick)
-        except tk.TclError:
-            return
-        if activa:
-            self._animar()
-
     def _animar(self):
-        app = self.app
-        self.t += 0.033
-        self.ticks += 1
-        thr = _pos_nivel(app.thr_var.get())
-        objetivo = _pos_nivel(app.last_level) if app.running else 0.0
-        self.nivel += (objetivo - self.nivel) * (0.6 if objetivo > self.nivel else 0.2)
-        if self.ticks % 2 == 0:
-            self.hist.append(self.nivel)
-
-        n = self.BARRAS
-        for i, (item, x, v) in enumerate(zip(self._barras, self._bx, self.hist)):
-            env = 0.4 + 0.6 * math.sin(math.pi * (i + 0.5) / n)
-            mitad = max(v * env * self._amp, 0.6)
-            if i >= n - 3:
-                color = estilos.PRIMARIO
-            elif v >= thr:
-                color = estilos.TEXTO
-            else:
-                color = estilos.ACENTO
-            self.coords(item, x, self._yc - mitad, x, self._yc + mitad)
-            self.itemconfigure(item, fill=color)
-
-        m = estilos.MEDIDOR
-        ns = self.SEGMENTOS
-        lleno = int(round(self.nivel * ns))
-        marca = min(ns - 1, int(thr * ns))
-        activo = self.nivel > thr
-        for i, seg in enumerate(self._segs):
-            if i == marca:
-                color = m["umbral"]
-            elif i < lleno:
-                color = m["barra_activa"] if activo else m["barra_baja"]
-            else:
-                color = m["barra_inactiva"]
-            self.itemconfigure(seg, fill=color)
-
-        anillo = self._items["anillo"]
+        if self._animation or not self._tam or not self.winfo_ismapped():
+            return
         if self.modo == "grabando":
-            r = self._rr * (1.10 + 0.10 * math.sin(self.t * 6))
-            self.coords(anillo, self._mx - r, self._my - r, self._mx + r, self._my + r)
-            self.itemconfigure(anillo, state="normal")
+            self.hist.append(_pos_nivel(self.app.last_level))
+            self._onda()
+            self._animation = self.after(60, self._tick)
         else:
-            self.itemconfigure(anillo, state="hidden")
+            self.hist = collections.deque([0.0] * self.BARRAS, maxlen=self.BARRAS)
+
+    def _tick(self):
+        self._animation = None
+        self._animar()
+
+    def _onda(self):
+        for i, ((item, x), nivel) in enumerate(zip(self._barras, self.hist)):
+            if self.modo == "grabando":
+                v = nivel
+            else:
+                # Silueta de la onda de la marca, sin animar ni simular una captura.
+                t = (i - self.BARRAS//2) / 10
+                v = (0.97*math.exp(-3*t*t) + 0.60*math.exp(-5*(t+1.12)**2)
+                     + 0.50*math.exp(-6*(t-1.24)**2)) * (0.74 + 0.26*math.cos(2.1*i+2))
+            altura = max(1, v*self._amp)
+            tinta = estilos.PRIMARIO if 23 <= i <= 29 else estilos.color(estilos.TEXTO)
+            if self.modo != "grabando" and (i < 5 or i >= self.BARRAS-5):
+                tinta = "#C4BCA9"
+            self.coords(item, x, self._yc-altura, x, self._yc+altura)
+            self.itemconfigure(item, fill=tinta)
+
+
+class Desplegable(ctk.CTkComboBox):
+    """El texto de un selector de solo lectura funciona igual que la flecha."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._entry.configure(cursor="hand2")
+        self.bind("<Button-1>", self._abrir)
+        self.bind("<Alt-Down>", self._abrir)
+        self.bind("<F4>", self._abrir)
+
+    def _abrir(self, event):
+        if self.cget("state") == "readonly" and self.cget("values"):
+            self._entry.focus_set()
+            self._open_dropdown_menu()
+        return "break"
 
 
 class SmoothScrollableFrame(ctk.CTkScrollableFrame):
     """Contenedor que agrupa la rueda para evitar repintados parciales del canvas."""
 
-    WHEEL_UNITS = 26
-    MAX_FRAME_UNITS = 10
+    WHEEL_UNITS = 72
+    MAX_FRAME_UNITS = 24
 
     def __init__(self, *args, **kwargs):
         self._pending_scroll_x = 0.0
@@ -1054,8 +983,6 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
         delta = getattr(event, "delta", 0)
         if not delta:
             delta = 120 if getattr(event, "num", 4) == 4 else -120
-        # Un giro de rueda de Windows equivale normalmente a 120; 20 unidades
-        # dejan un desplazamiento cómodo sin obligar a repetir tantos giros.
         steps = -(delta / 120) * self.WHEEL_UNITS
         if self._shift_pressed:
             self._pending_scroll_x += steps
@@ -1101,7 +1028,7 @@ class VoiceLibrary(ctk.CTkFrame):
         self.bind("<Configure>", self._on_resize)
         self.form_frame = ctk.CTkFrame(self, fg_color=estilos.TRANSPARENTE)
         self._build_form()
-        self.show_list()
+        self._avatars = {}
 
     # ---- lista ----
     def show_list(self):
@@ -1118,9 +1045,9 @@ class VoiceLibrary(ctk.CTkFrame):
             if w is not self.grid_host:
                 w.destroy()
         self._cards = []
-        self._cols = 0
+        self._avatars.clear()
         current = self.app.cfg["fish_voice_id"]
-        self._card("", DEFAULT_VOICE_LABEL, "Sin voz personalizada", current == "", removable=False)
+        self._card("", DEFAULT_VOICE_LABEL, "Fish Audio", current == "", removable=False)
         for v in self.app.cfg["voices"]:
             self._card(v["id"], v["name"], v["id"], v["id"] == current, removable=True)
         self._reflow(force=True)
@@ -1138,9 +1065,9 @@ class VoiceLibrary(ctk.CTkFrame):
         self._resize_job = self.after(60, self._reflow)
 
     def _columnas(self):
-        ancho = self.winfo_width() - 2 * (estilos.MARGEN - 6) - 24  # 24 = barra de scroll
+        ancho = int(self.winfo_width() / _escala(self.app)) - 2 * (estilos.MARGEN - 6) - 24  # 24 = barra de scroll
         celda = estilos.TARJETA_VOZ_ANCHO + 2 * estilos.TARJETA_VOZ_GAP
-        return max(1, ancho // celda)
+        return max(1, min(len(self._cards), ancho // celda))
 
     def _reflow(self, force=False):
         """Reparte los cuadritos en filas según el ancho disponible."""
@@ -1179,12 +1106,23 @@ class VoiceLibrary(ctk.CTkFrame):
             ctk.CTkButton(botones, text="Usar", command=lambda i=vid: self.use(i),
                           **estilos.boton("primario")).pack(side="left", fill="x", expand=True)
 
-        self.app.make_avatar(card, vid, name, estilos.AVATAR_BIBLIOTECA).pack(pady=(16, 8))
+        box = ctk.CTkFrame(card, fg_color=estilos.TRANSPARENTE)
+        box.pack(pady=(16, 8))
+        self._avatars[vid] = (box, name)
+        self.refresh_avatar(vid)
         ctk.CTkLabel(card, text=self._recortar(name, 18),
                      **estilos.ETIQUETA["nombre_cuadro"]).pack(fill="x", padx=10)
         sub_txt = sub if len(sub) <= 18 else sub[:8] + "…" + sub[-6:]
         ctk.CTkLabel(card, text=sub_txt, **estilos.ETIQUETA["suave_centro"]).pack(
             fill="x", padx=10, pady=(2, 0))
+
+    def refresh_avatar(self, vid):
+        if vid not in self._avatars:
+            return
+        box, name = self._avatars[vid]
+        for widget in box.winfo_children():
+            widget.destroy()
+        self.app.make_avatar(box, vid, name, estilos.AVATAR_BIBLIOTECA).pack()
 
     def use(self, vid):
         if self.app.running:
@@ -1259,7 +1197,7 @@ class VoiceLibrary(ctk.CTkFrame):
         vid = extract_id(self.id_var.get())
         voices = self.app.cfg["voices"]
         if not name or not vid:
-            self.app.show_modal("Añadir voz", "Escribe un nombre y un ID.")
+            self.app.show_modal("Añadir voz", "Escribe un nombre y un ID de 32 caracteres o un enlace de Fish Audio.")
             return
         if any(v["id"] == vid for v in voices):
             self.app.show_modal("Añadir voz", "Esa voz ya está en la biblioteca.")
@@ -1274,19 +1212,43 @@ class VoiceLibrary(ctk.CTkFrame):
 
 
 class App(ctk.CTk):
+    pedido_activacion = None
+
     def __init__(self):
         set_windows_app_identity()
         super().__init__()
         self.title("Myna STT")
         self.iconbitmap(ICON_PATH)
         self.iconbitmap(default=ICON_PATH)
-        self.geometry("820x900")
-        self.minsize(740, 780)
-        estilos.aplicar(self)
+        esc = _escala(self)
+        # Reserva espacio para la barra de tareas y el marco en pantallas compactas.
+        factor = min(1, (self.winfo_screenheight()-108)/(540*esc),
+                     (self.winfo_screenwidth()-48)/(600*esc))
+        if factor < 1:
+            ctk.set_widget_scaling(factor)
+            ctk.set_window_scaling(factor)
+            esc = _escala(self)
+        alto = min(720, max(540, int((self.winfo_screenheight() - 112) / esc)))
+        ancho = min(760, max(600, int((self.winfo_screenwidth() - 60) / esc)))
+        x = max(0, round((self.winfo_screenwidth()-ancho*esc)/2))
+        y = max(0, round((self.winfo_screenheight()-alto*esc-72)/2))
+        self.geometry(f"{ancho}x{alto}+{x}+{y}")
+        self.minsize(600, 540)
         self.cfg = load_config()
+        estilos.aplicar(self, self.cfg["dark"])
+        self.tray_icon = None
+        self.tray_ready = False
+        self.tray_failed = False
+        self.pending_tray_close = False
+        self.updating = False
+        self.installing = False
+        self.self_test = "--self-test" in sys.argv
         self.ui_q = queue.Queue()
         self.engine = Engine(self.ui_q)
         self.running = False
+        self.testing = False
+        self.test_stop = threading.Event()
+        self.test_session = requests.Session()
         self.controls = []          # widgets de Configuración que se bloquean mientras corre
         self.meters = []            # canvas de los medidores de nivel
         self.last_level = 0.0
@@ -1303,7 +1265,14 @@ class App(ctk.CTk):
         self._build()
         if device_error:
             self.after_idle(lambda: self.show_modal("Audio", device_error))
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.protocol("WM_DELETE_WINDOW", self._close_window)
+        if not self.self_test:
+            if self.cfg["tray"]:
+                self._start_tray()
+            if not self.cfg["onboarded"] and not self.api_var.get():
+                self.wizard()
+            if self.cfg["updates"] and getattr(sys, "frozen", False):
+                self.after(3500, self.check_update)
         self.after(100, self.poll)
 
     # ---- utilidades ----
@@ -1369,7 +1338,6 @@ class App(ctk.CTk):
         self.monitor_var = tk.BooleanVar(value=bool(self.cfg["monitor_enabled"]))
         self.mondev_var = tk.StringVar(value=self._select(
             self.outputs, self.cfg["monitor_device"], default_idx=self._default_out()))
-        self.status_var = tk.StringVar(value="Detenido.")
         self.test_var = tk.StringVar(value="Hola, esto es una prueba.")
         self.key_var.trace_add("write", lambda *_: self._update_hotkey_hint())
 
@@ -1421,7 +1389,7 @@ class App(ctk.CTk):
     def _make_meter(self, parent):
         marco = ctk.CTkFrame(parent, **estilos.MEDIDOR_MARCO)
         canvas = tk.Canvas(marco, height=int(estilos.MEDIDOR_ALTO * _escala(self)),
-                           bg=estilos.MEDIDOR["fondo"], highlightthickness=0, bd=0)
+                           bg=estilos.color(estilos.MEDIDOR["fondo"]), highlightthickness=0, bd=0)
         canvas.pack(fill="x", padx=18, pady=7)
         canvas.bind("<Configure>", lambda e: self.draw_level(self.last_level))
         self.meters.append(canvas)
@@ -1431,77 +1399,91 @@ class App(ctk.CTk):
     def _build_main(self):
         view = ctk.CTkFrame(self.view_host, fg_color=estilos.FONDO)
         acciones = crear_cabecera(view, "", "", marca=True)
-        ctk.CTkButton(acciones, text="⚙  Configuración", command=lambda: self.show("settings"),
-                      **estilos.boton("secundario", width=156)).pack()
+        ctk.CTkButton(acciones, text="Ajustes", image=icono("ajustes"), command=lambda: self.show("settings"),
+                      **estilos.boton("secundario", width=114)).pack()
         m, s, p = estilos.MARGEN, estilos.SEPARACION, estilos.PAD_TARJETA
+        body = ctk.CTkFrame(view, fg_color=estilos.TRANSPARENTE)
+        body.pack(fill="both", expand=True, padx=m, pady=(0, m))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(2, weight=1)
+        self.panel = PanelVoz(body, self)
+        self.panel.grid(row=0, column=0, sticky="nsew", pady=(0, s))
 
-        # Tarjeta central: onda de voz, estado y micrófono para hablar
-        self.panel = PanelVoz(view, self)
-        self.panel.pack(fill="x", padx=max(m - 14, 0), pady=(0, 0))
+        def resize(event):
+            esc = _escala(self)
+            alto = min(268, max(174, event.height / esc * 0.41))
+            body.grid_rowconfigure(0, minsize=round((alto+s)*esc))
 
-        # Fila de control: iniciar/detener + estado
-        ctrl = ctk.CTkFrame(view, fg_color=estilos.TRANSPARENTE)
-        ctrl.pack(fill="x", padx=m, pady=(0, s))
-        self.start_btn = ctk.CTkButton(ctrl, text="Iniciar", command=self.toggle,
-                                       **estilos.boton("primario", grande=True, width=168))
-        self.start_btn.pack(side="left")
-        info = ctk.CTkFrame(ctrl, fg_color=estilos.TRANSPARENTE)
-        info.pack(side="left", fill="x", expand=True, padx=(18, 0))
-        # Barra de descarga del modelo (solo visible mientras se descarga)
-        self.dl_frame = ctk.CTkFrame(info, fg_color=estilos.TRANSPARENTE)
-        self.dl_lbl = ctk.CTkLabel(self.dl_frame, text="", **estilos.ETIQUETA["suave"])
-        self.dl_lbl.pack(anchor="w", pady=(0, 6))
+        body.bind("<Configure>", resize, add="+")
+        self.dl_frame = ctk.CTkFrame(self.panel.control, fg_color=estilos.TRANSPARENTE)
+        self.dl_lbl = ctk.CTkLabel(self.dl_frame, text="", height=20, **estilos.ETIQUETA["suave"])
+        self.dl_lbl.pack(anchor="w", pady=(0, 4))
         self.dl_bar = ctk.CTkProgressBar(self.dl_frame, **estilos.BARRA_PROGRESO)
         self.dl_bar.pack(fill="x")
         self.dl_indeterminate = False
-        self.status_lbl = ctk.CTkLabel(info, textvariable=self.status_var, **estilos.ETIQUETA["estado"])
-        self.status_lbl.pack(anchor="w")
-        self.hint_lbl = ctk.CTkLabel(info, text="", **estilos.ETIQUETA["suave"])
-        self.hint_lbl.pack(anchor="w")
-        self._update_hotkey_hint()
 
-        # Tarjeta: voz activa
-        voz = ctk.CTkFrame(view, **estilos.TARJETA)
-        voz.pack(fill="x", padx=m, pady=(0, s))
-        self.voice_avatar_box = ctk.CTkFrame(voz, fg_color=estilos.TRANSPARENTE)
-        self.voice_avatar_box.pack(side="left", padx=(p - 4, 16), pady=p - 6)
-        ctk.CTkButton(voz, text="Elegir voz", command=lambda: self.show("library"),
-                      **estilos.boton("secundario", width=124)).pack(side="right", padx=p)
-        info_voz = ctk.CTkFrame(voz, fg_color=estilos.TRANSPARENTE)
-        info_voz.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(info_voz, text="VOZ ACTIVA", **estilos.ETIQUETA["micro"]).pack(anchor="w")
-        self.voice_name_lbl = ctk.CTkLabel(info_voz, text="", **estilos.ETIQUETA["nombre_voz"])
+        voz = ctk.CTkFrame(body, **estilos.TARJETA)
+        voz.grid(row=1, column=0, sticky="ew", pady=(0, s))
+        fila = ctk.CTkFrame(voz, fg_color=estilos.TRANSPARENTE)
+        fila.pack(fill="x", padx=p, pady=14)
+        self.voice_avatar_box = ctk.CTkFrame(fila, fg_color=estilos.TRANSPARENTE)
+        self.voice_avatar_box.pack(side="left", padx=(0, 14))
+        ctk.CTkButton(fila, text="Elegir voz", command=lambda: self.show("library"),
+                      **estilos.boton("secundario", width=122)).pack(side="right")
+        info = ctk.CTkFrame(fila, fg_color=estilos.TRANSPARENTE)
+        info.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(info, text="VOZ ACTIVA", height=17, **estilos.ETIQUETA["micro"]).pack(anchor="w")
+        self.voice_name_lbl = ctk.CTkLabel(info, text="", height=26, **estilos.ETIQUETA["nombre_voz"])
         self.voice_name_lbl.pack(anchor="w")
-        self.voice_id_lbl = ctk.CTkLabel(info_voz, text="", **estilos.ETIQUETA["micro"])
-        self.voice_id_lbl.pack(anchor="w")
-
-        # Tarjeta: probar voz
-        prueba = ctk.CTkFrame(view, **estilos.TARJETA)
-        prueba.pack(fill="x", padx=m, pady=(0, m), side="bottom")
-        ctk.CTkLabel(prueba, text="Probar voz", **estilos.ETIQUETA["cuerpo"]).pack(
-            side="left", padx=(p, 12), pady=p - 6)
-        self.test_btn = ctk.CTkButton(prueba, text="Probar", command=self.test_voice,
-                                      **estilos.boton("primario", width=96))
-        self.test_btn.pack(side="right", padx=(10, p - 4))
+        ctk.CTkFrame(voz, height=1, fg_color=estilos.BORDES).pack(fill="x", padx=p)
+        prueba = ctk.CTkFrame(voz, fg_color=estilos.TRANSPARENTE)
+        prueba.pack(fill="x", padx=p, pady=14)
+        self.test_btn = ctk.CTkButton(prueba, text="Probar voz", image=icono("play", estilos.TEXTO_SOBRE_COLOR, size=13),
+                                      command=self.test_voice, **estilos.boton("amarillo", width=122))
+        self.test_btn.pack(side="right", padx=(12, 0))
         self.test_entry = ctk.CTkEntry(prueba, textvariable=self.test_var, **estilos.ENTRADA_TEXTO)
         self.test_entry.pack(side="left", fill="x", expand=True)
         self.test_entry.bind("<Control-Return>", lambda _event: self.test_voice())
 
-        # Tarjeta: actividad
-        act = ctk.CTkFrame(view, **estilos.TARJETA)
-        act.pack(fill="both", expand=True, padx=m, pady=(0, s))
-        ctk.CTkLabel(act, text="ACTIVIDAD", **estilos.ETIQUETA["micro"]).pack(
-            anchor="w", padx=p, pady=(p - 8, 6))
-        self.log_txt = ctk.CTkTextbox(act, height=100, state="disabled", **estilos.CUADRO_TEXTO)
-        self.log_txt.pack(fill="both", expand=True, padx=p - 8, pady=(0, p - 8))
-
+        act = ctk.CTkFrame(body, **estilos.TARJETA)
+        act.grid(row=2, column=0, sticky="nsew")
+        cab = ctk.CTkFrame(act, fg_color=estilos.TRANSPARENTE)
+        cab.pack(fill="x", padx=p, pady=(10, 4))
+        ctk.CTkLabel(cab, text="Actividad", **estilos.ETIQUETA["seccion"]).pack(side="left")
+        self.clear_btn = ctk.CTkButton(cab, text="Limpiar", command=self.clear_log, width=70,
+                                      height=28, fg_color=estilos.PANEL, hover_color=estilos.ENTRADA,
+                                      text_color=estilos.TEXTO_SECUNDARIO, font=estilos.FUENTE_PEQUENA)
+        self.setup_btn = ctk.CTkButton(cab, text="Configurar clave  →", command=self._open_api,
+                                      **estilos.boton("secundario", width=150, height=30))
+        self.empty_log = ctk.CTkLabel(act, text="", height=20, **estilos.ETIQUETA["suave"])
+        self.log_txt = ctk.CTkTextbox(act, height=1, state="disabled", **estilos.CUADRO_TEXTO)
+        self.clear_log()
         self.refresh_voice_card()
         return view
 
+    def clear_log(self):
+        self.log_txt.configure(state="normal")
+        self.log_txt.delete("1.0", "end")
+        self.log_txt.configure(state="disabled")
+        self.log_txt.pack_forget()
+        self.clear_btn.pack_forget()
+        self.empty_log.pack(anchor="w", padx=estilos.PAD_TARJETA, pady=(0, 10))
+        self._empty_message()
+
+    def _empty_message(self):
+        if self.api_var.get().strip() or self.log_txt.winfo_manager():
+            self.setup_btn.pack_forget()
+            self.empty_log.configure(text="Aquí aparecerán las transcripciones y los avisos.")
+        else:
+            self.setup_btn.pack(side="right")
+            self.empty_log.configure(text="Añade tu clave de Fish Audio para probar la voz o iniciar el micrófono.")
+
+    def _open_api(self):
+        self.show("settings")
+        self.settings_scroll._parent_canvas.yview_moveto(0)
+        self.api_entry.focus_set()
+
     def _update_hotkey_hint(self):
-        if hasattr(self, "hint_lbl"):
-            self.hint_lbl.configure(
-                text=f"También puedes mantener pulsada la tecla {self.key_var.get().upper()} para hablar.")
         if hasattr(self, "panel"):
             self.panel.actualizar_texto()
 
@@ -1532,7 +1514,7 @@ class App(ctk.CTk):
         card.filas_creadas += 1
         fila = ctk.CTkFrame(card, fg_color=estilos.TRANSPARENTE)
         fila.pack(fill="x", padx=estilos.PAD_TARJETA, pady=estilos.PAD_FILA)
-        fila.grid_columnconfigure(0, minsize=estilos.ANCHO_ETIQUETA)
+        fila.grid_columnconfigure(0, minsize=round(estilos.ANCHO_ETIQUETA * _escala(self)))
         fila.grid_columnconfigure(1, weight=1)
         textos = ctk.CTkFrame(fila, fg_color=estilos.TRANSPARENTE)
         textos.grid(row=0, column=0, sticky="w")
@@ -1545,7 +1527,7 @@ class App(ctk.CTk):
         return control
 
     def _combo(self, parent, variable, values):
-        cb = ctk.CTkComboBox(parent, variable=variable, values=values, state="readonly",
+        cb = Desplegable(parent, variable=variable, values=values, state="readonly",
                              command=lambda _v: self.save(), **estilos.DESPLEGABLE)
         cb.pack(fill="x")
         cb.bind("<Configure>", lambda _event: self._fit_combo_dropdown(cb), add="+")
@@ -1576,10 +1558,26 @@ class App(ctk.CTk):
             scroll, text="La app está activa: pulsa Detener para cambiar estos ajustes.",
             **estilos.AVISO)
 
-        # 1. Dispositivos de audio
+        self.settings_scroll = scroll
+        card = self._seccion(scroll, "Fish Audio", "Acceso y modelo para generar la voz.")
+        self.first_card = card
+        ctl = self._fila(card, "Clave API")
+        self.show_key_btn = ctk.CTkButton(ctl, text="Mostrar", command=self._toggle_key,
+                                          **estilos.boton("secundario", width=84))
+        self.show_key_btn.pack(side="right", padx=(8, 0))
+        self.api_entry = self._reg(ctk.CTkEntry(ctl, textvariable=self.api_var, show="•",
+                                                **estilos.ENTRADA_TEXTO))
+        self.api_entry.pack(side="left", fill="x", expand=True)
+        self.api_entry.bind("<FocusOut>", lambda e: self.save())
+        self.fishmodel_entry = self._reg(ctk.CTkEntry(
+            self._fila(card, "Modelo Fish"), textvariable=self.fishmodel_var, **estilos.ENTRADA_TEXTO))
+        self.fishmodel_entry.pack(fill="x")
+        self.fishmodel_entry.bind("<FocusOut>", lambda e: self.save())
+
+
+        # Dispositivos de audio
         card = self._seccion(scroll, "Dispositivos de audio",
                              "Micrófono de entrada y salida hacia el cable virtual.")
-        self.first_card = card
         self.in_cb = self._combo(self._fila(card, "Micrófono (entrada)"),
                                  self.in_var, [n for n, _ in self.inputs])
         self.out_cb = self._combo(self._fila(card, "Salida (cable virtual)"),
@@ -1620,35 +1618,17 @@ class App(ctk.CTk):
         ctl = self._fila(card, "Nivel del micrófono", "Con la app iniciada, ajusta el umbral.")
         self._make_meter(ctl).pack(fill="x")
 
-        # 4. Fish Audio
-        card = self._seccion(scroll, "Fish Audio", "Acceso y modelo para generar la voz.")
-        ctl = self._fila(card, "Clave API")
-        self.show_key_btn = ctk.CTkButton(ctl, text="Mostrar", command=self._toggle_key,
-                                          **estilos.boton("secundario", width=84))
-        self.show_key_btn.pack(side="right", padx=(8, 0))
-        self.api_entry = self._reg(ctk.CTkEntry(ctl, textvariable=self.api_var, show="•",
-                                                **estilos.ENTRADA_TEXTO))
-        self.api_entry.pack(side="left", fill="x", expand=True)
-        self.api_entry.bind("<FocusOut>", lambda e: self.save())
-        self.fishmodel_entry = self._reg(ctk.CTkEntry(
-            self._fila(card, "Modelo Fish"), textvariable=self.fishmodel_var, **estilos.ENTRADA_TEXTO))
-        self.fishmodel_entry.pack(fill="x")
-        self.fishmodel_entry.bind("<FocusOut>", lambda e: self.save())
-
         # 5. Controles de audio de Fish Audio
         card = self._seccion(scroll, "Controles de audio (Fish Audio)",
                              "Ajustes opcionales que se envían al generar la voz.")
-        nota = ("No documentado en la API: no se envía." if not TAG_COMPAT_PARAM
-                else "Se envía a la API.")
         for texto, var, ayuda, attr in (
                 ("Normalización de volumen", self.normvol_var, None, "cb_normvol"),
-                ("Normalización de texto", self.normtext_var, None, "cb_normtext"),
-                ("Compatibilidad de etiquetas", self.tagcompat_var, nota, "cb_tagcompat")):
+                ("Normalización de texto", self.normtext_var, None, "cb_normtext")):
             sw = self._reg(ctk.CTkSwitch(self._fila(card, texto, ayuda), text="", variable=var,
                                          command=self.save, **estilos.INTERRUPTOR))
             sw.pack(anchor="e")
             setattr(self, attr, sw)
-        ctl = self._fila(card, "Valores por defecto", "Desactiva las tres opciones.")
+        ctl = self._fila(card, "Valores por defecto", "Desactiva ambas opciones.")
         self.reset_btn = self._reg(ctk.CTkButton(
             ctl, text="Restablecer a normal", command=self.reset_audio,
             **estilos.boton("secundario", width=170)))
@@ -1674,13 +1654,14 @@ class App(ctk.CTk):
         self.hf_token_entry.pack(fill="x")
         self.hf_token_entry.bind("<FocusOut>", lambda e: self.save())
 
+        self._preferences(scroll)
         footer = ctk.CTkFrame(scroll, fg_color=estilos.TRANSPARENTE, height=28)
         footer.pack(fill="x", padx=estilos.MARGEN, pady=(8, 8))
         footer.pack_propagate(False)
         footer_content = ctk.CTkFrame(footer, fg_color=estilos.TRANSPARENTE)
         footer_content.pack(anchor="center")
         ctk.CTkLabel(
-            footer_content, text="Beta · ", **estilos.ETIQUETA["suave_centro"]
+            footer_content, text=f"v{actualizaciones.VERSION} · ", **estilos.ETIQUETA["suave_centro"]
         ).pack(side="left")
         enlace = ctk.CTkLabel(
             footer_content, text="JC",
@@ -1705,6 +1686,9 @@ class App(ctk.CTk):
             view.pack_forget()
         if name == "library":
             self.library.show_list()
+        if name == "main":
+            self.panel.actualizar_texto()
+            self._empty_message()
         self.views[name].pack(fill="both", expand=True)
 
     def show_main(self):
@@ -1723,8 +1707,7 @@ class App(ctk.CTk):
         for w in self.voice_avatar_box.winfo_children():
             w.destroy()
         self.make_avatar(self.voice_avatar_box, vid, name, estilos.AVATAR_PRINCIPAL).pack()
-        self.voice_name_lbl.configure(text=name)
-        self.voice_id_lbl.configure(text=vid or "Sin voz personalizada")
+        self.voice_name_lbl.configure(text=VoiceLibrary._recortar(name, 28))
 
     def select_voice(self, vid):
         self.cfg["fish_voice_id"] = vid
@@ -1738,10 +1721,13 @@ class App(ctk.CTk):
             img = self.cover_image(vid, size)
             if img:
                 return ctk.CTkLabel(parent, image=img, text="", width=size, height=size)
-        initial = (name[:1] or "?").upper() if vid else "♪"
-        return ctk.CTkLabel(parent, text=initial, width=size, height=size,
-                            font=(estilos.FUENTE, size // 2, "bold"),
-                            **{**estilos.AVATAR_VACIO, "corner_radius": size // 2})
+        fondo = estilos.PANEL_ALTERNATIVO if vid else "#FFE9A0"
+        circulo = ctk.CTkFrame(parent, width=size, height=size, corner_radius=size//2, fg_color=fondo)
+        ctk.CTkLabel(circulo, text=name[:1].upper() if vid else "", fg_color=fondo,
+                     font=(estilos.FUENTE, round(size*0.42), "bold"),
+                     image=None if vid else icono("voz", estilos.TEXTO_SOBRE_COLOR, size=size//2)).place(
+                         relx=0.5, rely=0.5, anchor="center")
+        return circulo
 
     def cover_image(self, vid, size):
         pil = self.covers.get(vid)
@@ -1751,10 +1737,6 @@ class App(ctk.CTk):
         if key not in self._cover_cache:
             self._cover_cache[key] = ctk.CTkImage(light_image=pil, size=(size, size))
         return self._cover_cache[key]
-
-    def refresh_library(self):
-        if self.library.winfo_ismapped():
-            self.library.render()
 
     def _set_cover(self, vid, data):
         try:
@@ -1770,6 +1752,8 @@ class App(ctk.CTk):
             self.cover_failed.add(vid)
 
     def request_cover(self, vid):
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", vid):
+            return
         if vid in self.covers or vid in self.cover_pending or vid in self.cover_failed:
             return
         path = os.path.join(COVERS_DIR, vid + ".webp")
@@ -1817,7 +1801,7 @@ class App(ctk.CTk):
         thr = float(self.thr_var.get())
         esc = _escala(self)
         for c in self.meters:
-            if not c.winfo_exists():
+            if not c.winfo_ismapped():
                 continue
             dibujar_medidor(c, val, thr, esc)
 
@@ -1828,7 +1812,14 @@ class App(ctk.CTk):
         self.draw_level(self.last_level)
 
     def append_log(self, text):
+        if not self.log_txt.winfo_manager():
+            self.empty_log.pack_forget()
+            self.setup_btn.pack_forget()
+            self.clear_btn.pack(side="right")
+            self.log_txt.pack(fill="both", expand=True, padx=14, pady=(0, 10))
         self.log_txt.configure(state="normal")
+        if int(self.log_txt.index("end-1c").split(".")[0]) > 500:
+            self.log_txt.delete("1.0", "101.0")
         self.log_txt.insert("end", text + "\n")
         self.log_txt.see("end")
         self.log_txt.configure(state="disabled")
@@ -1903,33 +1894,58 @@ class App(ctk.CTk):
 
     def toggle(self):
         if self.running:
+            self.test_stop.set()
             self.engine.stop()
             self.start_btn.configure(state="disabled")
+            return
+        if self.testing:
             return
         self.save()
         in_idx, out_idx = self._resolve_devices()
         if in_idx is None or out_idx is None:
-            self.show_modal("Dispositivos", "Elige un micrófono y una salida en Configuración.")
+            self.show_modal("Dispositivos", "Elige un micrófono y una salida en Ajustes.")
             return
         if not self.cfg["fish_api_key"]:
-            self.show_modal("Fish Audio", "Falta la clave API de Fish Audio (en Configuración).")
+            self._open_api()
             return
         self.running = True
         self.set_controls(False)
-        self.start_btn.configure(text="Detener", **estilos.colores_boton("peligro"))
+        self.panel.set_estado("Cargando")
+        self.start_btn.configure(text="Detener", image=icono("stop", "#FFFDF8", 15),
+                                 **estilos.colores_boton("peligro"))
         self.engine.start(self.cfg, in_idx, self._out_devices())
 
     def test_voice(self):
+        if self.testing:
+            return
         self.save()
         out_idx = self._out_devices()
         text = ensure_final_period(self.test_var.get())
-        if not out_idx or not text:
+        if not text:
+            self.test_entry.focus_set()
             return
-        self.append_log("Probando voz...")
-        threading.Thread(
-            target=lambda: speak(text, dict(self.cfg), out_idx, lambda m: self.ui_q.put(("log", m))),
-            daemon=True,
-        ).start()
+        if not self.cfg["fish_api_key"]:
+            self._open_api()
+            return
+        if not out_idx:
+            self.show_modal("Dispositivos", "Elige una salida de audio en Ajustes.")
+            return
+        self.testing = True
+        self.test_stop.clear()
+        self.test_btn.configure(state="disabled", text="Probando…")
+        self.refresh_btn.configure(state="disabled")
+        if not self.running:
+            self.start_btn.configure(state="disabled")
+        self.append_log("Probando voz…")
+        cfg = dict(self.cfg)
+
+        def probar():
+            try:
+                speak(text, cfg, out_idx, self.engine.log, self.test_stop, self.test_session)
+            finally:
+                self.ui_q.put(("test_done", None))
+
+        threading.Thread(target=probar, daemon=True).start()
 
     def show_download(self, val):
         """val = None (ocultar), (0, 0) (empezando) o (hecho, total) en bytes."""
@@ -1938,9 +1954,11 @@ class App(ctk.CTk):
                 self.dl_bar.stop()
                 self.dl_indeterminate = False
             self.dl_frame.pack_forget()
+            self.panel.hint.pack(side="left", fill="x", expand=True)
             return
-        if not self.dl_frame.winfo_ismapped():
-            self.dl_frame.pack(fill="x", pady=(0, 8), before=self.status_lbl)
+        if not self.dl_frame.winfo_manager():
+            self.panel.hint.pack_forget()
+            self.dl_frame.pack(side="left", fill="x", expand=True, padx=6)
         done, total = val
         if not total:
             if not self.dl_indeterminate:
@@ -1956,19 +1974,11 @@ class App(ctk.CTk):
         frac = min(done / total, 1.0)
         self.dl_bar.set(frac)
         self.dl_lbl.configure(
-            text=f"Descargando modelo Whisper… {frac * 100:.0f} %  ({done / 1e6:.0f} MB de {total / 1e6:.0f} MB)")
-
-    def _style_status(self, text):
-        if text.startswith("Grabando"):
-            color = estilos.PELIGRO
-        elif text.startswith("Detenido"):
-            color = estilos.TEXTO_SECUNDARIO
-        else:
-            color = estilos.TEXTO
-        self.status_lbl.configure(text_color=color)
-        self.panel.set_estado(text)
+            text=f"{frac * 100:.0f} %   ·   {done / 1e6:.0f} de {total / 1e6:.0f} MB")
 
     def poll(self):
+        if self.pedido_activacion and self.pedido_activacion():
+            self._handle("restore", None)
         try:
             while True:
                 kind, val = self.ui_q.get_nowait()
@@ -1982,11 +1992,37 @@ class App(ctk.CTk):
         self.after(100, self.poll)
 
     def _handle(self, kind, val):
-        if kind == "log":
+        if kind == "restore":
+            self.pending_tray_close = False
+            if self.state() in ("iconic", "withdrawn"):
+                self.deiconify()
+            self.lift()
+            self.focus_force()
+        elif kind == "exit":
+            self.on_close()
+        elif kind == "tray_ready":
+            self.tray_ready = True
+            if self.pending_tray_close and self.state() == "iconic" and self.tray_icon.visible:
+                self.withdraw()
+            self.pending_tray_close = False
+        elif kind == "tray_error":
+            self.tray_ready = False
+            self.tray_failed = True
+            self.append_log(val)
+            self.deiconify()
+        elif kind == "update":
+            self._update_result(*val)
+        elif kind == "log":
             self.append_log(val)
         elif kind == "status":
-            self.status_var.set(val)
-            self._style_status(val)
+            if val.startswith("Grabando") or not self.engine.button_down or val.startswith("Detenido"):
+                self.panel.set_estado(val)
+        elif kind == "test_done":
+            self.testing = False
+            self.test_btn.configure(state="normal", text="Probar voz")
+            if not self.running:
+                self.start_btn.configure(state="normal")
+                self.refresh_btn.configure(state="normal")
         elif kind == "download":
             self.show_download(val)
         elif kind == "level":
@@ -1995,7 +2031,10 @@ class App(ctk.CTk):
             self.running = bool(val)
             if not self.running:
                 self.set_controls(True)
-                self.start_btn.configure(text="Iniciar", state="normal",
+                if self.testing:
+                    self.refresh_btn.configure(state="disabled")
+                self.start_btn.configure(text="Iniciar", state="disabled" if self.testing else "normal",
+                                         image=icono("play", estilos.PANEL, 15),
                                          **estilos.colores_boton("primario"))
                 self.draw_level(0.0)
         elif kind == "cover":
@@ -2005,22 +2044,228 @@ class App(ctk.CTk):
                 self.cover_failed.add(vid)
             else:
                 self._set_cover(vid, data)
-            self.refresh_library()
-            self.refresh_voice_card()
+                if self.library.winfo_ismapped():
+                    self.library.refresh_avatar(vid)
+                if vid == self.cfg["fish_voice_id"]:
+                    self.refresh_voice_card()
         elif kind == "key":
             self.key_btn.configure(state="normal", text="Cambiar")
             if val:
                 self.key_var.set(val)
                 self.save()
 
+    def _preferences(self, scroll):
+        card = self._seccion(scroll, "Aplicación", f"Myna {actualizaciones.VERSION} para Windows")
+        for key, label in (("dark", "Modo oscuro"), ("tray", "Enviar a la bandeja con la X"),
+                           ("updates", "Buscar versiones al iniciar")):
+            var = tk.BooleanVar(value=self.cfg[key])
+            ctk.CTkSwitch(self._fila(card, label), text="", variable=var,
+                          command=lambda k=key, v=var: self.preference(k, v.get()),
+                          **estilos.INTERRUPTOR).pack(anchor="e")
+        self.update_btn = ctk.CTkButton(self._fila(card, "Actualizaciones"), text="Buscar actualización",
+                                        command=lambda: self.check_update(True),
+                                        **estilos.boton("secundario", width=190))
+        self.update_btn.pack(anchor="e")
+        self._reg(ctk.CTkButton(self._fila(card, "Configuración inicial"), text="Abrir asistente",
+                                command=self.wizard, **estilos.boton("secundario"))).pack(anchor="e")
+
+    def preference(self, key, value):
+        self.cfg[key] = value
+        if key == "dark":
+            estilos.aplicar(self, value)
+            self.panel.configure(bg=estilos.color(estilos.FONDO))
+            self.panel._tam = None
+            self.panel._on_configure(None)
+            for meter in self.meters:
+                meter.configure(bg=estilos.color(estilos.ENTRADA))
+            self.draw_level(self.last_level)
+        elif key == "tray":
+            if value:
+                self._start_tray()
+            elif self.tray_ready:
+                self.tray_icon.visible = False
+        self.save()
+
+    def wizard(self, step=0):
+        if "wizard" in self.views:
+            self.views.pop("wizard").destroy()
+        view = self.views["wizard"] = ctk.CTkFrame(self.view_host, fg_color=estilos.FONDO)
+        self.show("wizard")
+        acciones = crear_cabecera(view, "", "", marca=True)
+        ctk.CTkLabel(acciones, text=f"PASO  {step+1}  /  3", **estilos.ETIQUETA["micro"]).pack()
+        progress = ctk.CTkProgressBar(view, **estilos.BARRA_PROGRESO)
+        progress.pack(fill="x", padx=20)
+        progress.set((step+1)/3)
+        card = ctk.CTkFrame(view, **estilos.TARJETA)
+        card.pack(fill="both", expand=True, padx=20, pady=20)
+        title = ("Bienvenido a Myna", "Entrada y salida", "Todo listo para hablar")[step]
+        ctk.CTkLabel(card, text=title, **estilos.ETIQUETA["titulo"]).pack(anchor="w", padx=26, pady=(22, 6))
+
+        def label(text):
+            ctk.CTkLabel(card, text=text, wraplength=480, justify="left",
+                         **estilos.ETIQUETA["cuerpo"]).pack(anchor="w", padx=26, pady=(10, 4))
+
+        def combo(var, values):
+            Desplegable(card, variable=var, values=values, state="readonly",
+                            **estilos.DESPLEGABLE).pack(fill="x", padx=26)
+
+        def finish():
+            self.cfg["onboarded"] = True
+            self.save()
+            self.show_main()
+            self.views.pop("wizard").destroy()
+
+        def advance():
+            if step == 0 and not self.api_var.get().strip():
+                self.show_modal("Clave de Fish Audio", "Escribe tu clave o pulsa «Más tarde» para continuar sin ella.")
+            elif step == 1 and None in self._resolve_devices():
+                self.show_modal("Audio", "Conecta tus dispositivos y pulsa «Actualizar lista».")
+            elif step < 2:
+                self.wizard(step+1)
+            else:
+                finish()
+
+        buttons = ctk.CTkFrame(card, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=26, pady=22)
+        ctk.CTkButton(buttons, text="Más tarde" if not step else "Atrás",
+                      command=finish if not step else lambda: self.wizard(step-1),
+                      **estilos.boton("secundario", width=114)).pack(side="left")
+        ctk.CTkButton(buttons, text="Continuar" if step < 2 else "Empezar", command=advance,
+                      **estilos.boton("amarillo")).pack(side="right")
+        if step == 0:
+            label("Whisper transcribe tu voz en este equipo. Fish Audio recibe el texto y genera la voz que elijas.")
+            label("Clave API de Fish Audio")
+            entrada = ctk.CTkEntry(card, textvariable=self.api_var, show="•", **estilos.ENTRADA_TEXTO)
+            entrada.pack(fill="x", padx=26)
+            label("La clave se guarda en este equipo, en config.json.")
+            ctk.CTkButton(card, text="Obtener clave en Fish Audio  ↗",
+                          command=lambda: webbrowser.open("https://fish.audio/es/app/api-keys/"),
+                          **estilos.boton("secundario", width=224)).pack(anchor="w", padx=26, pady=8)
+        elif step == 1:
+            label("Micrófono")
+            combo(self.in_var, [n for n, _ in self.inputs])
+            label("Salida de voz · Usa CABLE Input para enviarla a Discord u OBS.")
+            combo(self.out_var, [n for n, _ in self.outputs])
+            ctk.CTkButton(card, text="Actualizar lista", command=lambda: (self.refresh_devices(), self.wizard(1)),
+                          **estilos.boton("secundario")).pack(anchor="w", padx=26, pady=16)
+        else:
+            label("Modelo de Whisper · Se descargará la primera vez que pulses Iniciar.")
+            combo(self.model_var, WHISPER_MODELS)
+            label("Elige base para equipos modestos o small para equilibrar rapidez y precisión.")
+            label(f"Pulsa Iniciar y mantén pulsada la tecla {self.key_var.get().upper()} mientras hablas. Suéltala para enviar el texto a Fish Audio.")
+            label("También puedes escribir una frase y pulsar Probar voz.")
+
+    def _start_tray(self):
+        if self.tray_icon:
+            if self.tray_ready:
+                self.tray_icon.visible = True
+            return
+
+        def run():
+            try:
+                import pystray
+                menu = pystray.Menu(
+                    pystray.MenuItem("Abrir Myna", lambda: self.engine.ui("restore"), default=True),
+                    pystray.MenuItem("Salir", lambda: self.engine.ui("exit")))
+                self.tray_icon = pystray.Icon("Myna", Image.open(ICON_PATH), "Myna STT", menu)
+
+                def ready(icon):
+                    try:
+                        icon.visible = self.cfg["tray"]
+                    except Exception as exc:
+                        self.engine.ui("tray_error", f"No se pudo mostrar el icono de Myna: {exc}")
+                        icon.stop()
+                        return
+                    self.engine.ui("tray_ready")
+
+                self.tray_icon.run(setup=ready)
+            except Exception as exc:
+                self.engine.ui("tray_error", f"Bandeja de Windows no disponible: {exc}")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _close_window(self):
+        if not self.cfg["tray"] or self.tray_failed or self.self_test:
+            self.on_close()
+        elif self.tray_ready and self.tray_icon.visible:
+            self.save()
+            self.withdraw()
+        else:
+            # Solo una X pulsada durante el arranque espera al icono de Windows.
+            self.pending_tray_close = True
+            self.iconify()
+
+    def check_update(self, manual=False, asset=None):
+        if self.updating or (not manual and not self.cfg["updates"]):
+            return
+        if not getattr(sys, "frozen", False):
+            webbrowser.open("https://github.com/MikeTrollYT/Myna/releases/latest")
+            return
+        self.updating = True
+        self.installing = asset is not None
+        self.update_btn.configure(state="disabled", text="Descargando…" if asset else "Buscando…")
+
+        def worker():
+            try:
+                if asset:
+                    _, url, digest = asset
+                    result = actualizaciones.descargar(url, digest, Path(sys.executable).parent)
+                else:
+                    result = actualizaciones.buscar()
+                self.engine.ui("update", (manual, result, None))
+            except Exception as exc:
+                self.engine.ui("update", (manual, None, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_result(self, manual, result, error):
+        self.updating = self.installing = False
+        self.update_btn.configure(state="normal", text="Buscar actualización")
+        if error:
+            if manual:
+                self.show_modal("Actualización fallida", error)
+            else:
+                self.append_log("No se pudo consultar GitHub. Reintenta en Ajustes.")
+        elif isinstance(result, Path):
+            if self.running or self.testing:
+                result.unlink(missing_ok=True)
+                self.show_modal("Actualización", "Detén el audio y vuelve a buscar la actualización.")
+                return
+            try:
+                self.save()
+                actualizaciones.instalar(result)
+            except OSError as exc:
+                result.unlink(missing_ok=True)
+                self.show_modal("No se pudo actualizar", str(exc))
+                return
+            self.on_close()
+        elif result:
+            if self.running or self.testing or "wizard" in self.views or (
+                    hasattr(self, "_modal") and self._modal.winfo_exists()):
+                self.append_log(f"Myna {result[0]} disponible. Actualiza desde Ajustes al terminar.")
+                return
+            self.show_modal("Nueva versión", f"Myna {result[0]} está disponible. ¿Quieres descargarla y reiniciar?",
+                            (("Más tarde", "secundario", None),
+                             ("Actualizar", "amarillo", lambda: self.check_update(True, result))))
+        elif manual:
+            self.show_modal("Actualizaciones", f"Myna {actualizaciones.VERSION} está al día.")
+
     def on_close(self):
+        if self.installing:
+            self.show_modal("Actualización en curso", "Espera a que termine la descarga antes de cerrar Myna.")
+            return
         try:
             self.save()
         finally:
+            self.test_stop.set()
             self.engine.stop()
+            if not self.testing:
+                self.test_session.close()
+            if self.tray_icon and self.tray_ready:
+                self.tray_icon.stop()
             self.destroy()
 
 
 if __name__ == "__main__":
-    cargar_fuentes()
-    App().mainloop()
+    from launcher import main
+    main(sys.modules[__name__])

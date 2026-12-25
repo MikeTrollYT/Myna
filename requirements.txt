@@ -1,8 +1,9 @@
 customtkinter
-faster-whisper
+faster-whisper==1.2.1
+av==16.0.1
 keyboard
 numpy
 Pillow
 requests
 sounddevice
-soundfile
+pystray==0.19.5
